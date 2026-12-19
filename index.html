@@ -670,7 +670,7 @@ small.note{display:block}
               <input id="gift-added" type="checkbox" style="width:18px;min-height:18px;margin:3px 0 0;flex:none">
               <span>Tôi đã kết bạn / add tài khoản Rus Vanta từ trước</span>
             </label>
-            <small class="note" id="gift-help">Bắt buộc nhập mã kết bạn hoặc xác nhận đã add từ trước để tiếp tục.</small>
+            <small class="note" id="gift-help">Có thể điền sau, nhưng cần nhập mã kết bạn hoặc xác nhận đã add từ trước trước khi thanh toán.</small>
           </div>
         </div>
 
@@ -1029,7 +1029,7 @@ small.note{display:block}
     syncAccountLabels();
     updatePointsUI(sum);
     if(!cart.length){listEl.innerHTML='<p class="note">Chưa có sản phẩm nào.</p>';return}
-    listEl.innerHTML=cart.map(function(x,i){return '<div class="cart-row"><div class="cart-row-info"><b>'+escHtml(x.n)+'</b><small>'+escHtml(x.g)+' · '+escHtml(x.method)+(x.method==="Gift"?(x.friendAdded?" · Đã add từ trước":(x.addCode?" · Có mã kết bạn":" · Thiếu thông tin kết bạn")):"")+'</small></div><div class="cart-actions"><b>'+escHtml(vnd(x.p))+'</b><button class="remove-item" type="button" data-remove="'+i+'" aria-label="Xóa '+escHtml(x.n)+'">×</button></div></div>'}).join("");
+    listEl.innerHTML=cart.map(function(x,i){return '<div class="cart-row"><div class="cart-row-info"><b>'+escHtml(x.n)+'</b><small>'+escHtml(x.g)+' · '+escHtml(x.method)+itemLabel(x)+'</small></div><div class="cart-actions"><b>'+escHtml(vnd(x.p))+'</b><button class="remove-item" type="button" data-remove="'+i+'" aria-label="Xóa '+escHtml(x.n)+'">×</button></div></div>'}).join("");
   }
   function updatePointsUI(gross){
     if(typeof gross!=="number")gross=cart.reduce(function(a,x){return a+x.p},0);
@@ -1048,14 +1048,13 @@ small.note{display:block}
     $("points-summary").textContent=!currentCustomer?"Đăng nhập để xem và sử dụng điểm thành viên.":(displayPoints?"Đơn hiện tại dùng "+displayPoints+" điểm, giảm "+vnd(discount)+".":"Mỗi 10.000đ thực trả được cộng 1 điểm. Điểm chỉ được cộng khi đơn hoàn thành.");
   }
   function addCart(){
-    if(!validateTopupDetails()){goForm();return}
     var x=items[st.g][st.i];
     var methodName=st.m==="gift"?"Gift":"Log"+(st.w>=0?" – "+GW[st.w]:"");
     cart.push({
       g:G[st.g].n,n:x.n,p:x.p,method:methodName,
       addCode:st.g===0&&st.m==="gift"?$("fc").value.trim():"",
       friendAdded:st.g===0&&st.m==="gift"?$("gift-added").checked:false,
-      gateway:st.m==="log"?GW[st.w]:"",
+      gateway:st.m==="log"&&st.w>=0?GW[st.w]:"",gi:st.g,mk:st.m,
       account:st.m==="log"?$("acc").value.trim():"",
       password:st.m==="log"?$("pw").value:""
     });
@@ -1202,8 +1201,7 @@ small.note{display:block}
   }
   async function showQR(){
     if(!cart.length)return say("Giỏ hàng đang trống. Hãy thêm ít nhất một sản phẩm.","bad");
-    var invalidGift=cart.find(function(item){return item.g==="Sky: Children of the Light"&&item.method==="Gift"&&!String(item.addCode||"").trim()&&!item.friendAdded});
-    if(invalidGift)return say("Giỏ hàng có đơn Gift chưa có mã kết bạn và chưa xác nhận đã add từ trước. Vui lòng xóa gói đó và thêm lại với thông tin hợp lệ.","bad");
+    if(!activeOrder&&!completeCartInfo())return;
     var grossAmount=cart.reduce(function(a,x){return a+x.p},0);
     var discountAmount=selectedRedeemPoints===10?1000:selectedRedeemPoints===20?3000:selectedRedeemPoints===100?20000:0;
     var amount=grossAmount-discountAmount;
@@ -1240,21 +1238,49 @@ small.note{display:block}
     img.onerror=function(){if(!triedFallback){triedFallback=true;img.src=base+"qr_only.png"+params}else{img.style.display="none";$("qr-error").hidden=false}};
     $("qr-modal").hidden=false;syncBodyLock();img.src=base+"compact2.png"+params;
   }
-  function validateTopupDetails(){
-    if(st.g===0&&st.m==="gift"){
-      var friendCode=$("fc").value.trim(),alreadyAdded=$("gift-added").checked;
-      if(!friendCode&&!alreadyAdded){bad($("fc"),"Vui lòng nhập mã kết bạn Sky hoặc tích xác nhận bạn đã kết bạn với Rus Vanta từ trước.");return false}
-      if(friendCode&&alreadyAdded){$("gift-added").checked=false;alreadyAdded=false}
-      $("fc").removeAttribute("aria-invalid");
-      $("gift-added").removeAttribute("aria-invalid");
-    }
-    if(st.m==="log"){
-      if(st.w<0){$("gw").classList.add("gw-invalid");$("gw").focus();say("Vui lòng chọn cổng log trước khi thanh toán.","bad");return false}
-      $("gw").classList.remove("gw-invalid");
-      if(!$("acc").value.trim()){bad($("acc"),"Vui lòng nhập tài khoản log trước khi thanh toán.");return false}
-      if(!$("pw").value){bad($("pw"),"Vui lòng nhập mật khẩu log trước khi thanh toán.");return false}
-    }
-    return true;
+  function itemMissing(x){
+    if(x.mk==="gift")return (!String(x.addCode||"").trim()&&!x.friendAdded)?["gift"]:[];
+    var m=[];
+    if(!x.gateway)m.push("gw");
+    if(!String(x.account||"").trim())m.push("acc");
+    if(!x.password)m.push("pw");
+    return m;
+  }
+  function itemLabel(x){
+    if(x.mk==="gift")return x.friendAdded?" · Đã add từ trước":(x.addCode?" · Có mã kết bạn":" · Thiếu mã kết bạn");
+    return itemMissing(x).length?" · Thiếu thông tin log":" · Đã có thông tin log";
+  }
+  /* Điền thông tin còn thiếu cho các gói trong giỏ từ form hiện tại; trả false nếu vẫn thiếu */
+  function completeCartInfo(){
+    var code=$("fc").value.trim(),added=$("gift-added").checked,acc=$("acc").value.trim(),pw=$("pw").value;
+    cart.forEach(function(x){
+      if(!itemMissing(x).length||x.gi!==st.g||x.mk!==st.m)return;
+      if(x.mk==="gift"){
+        if(code){x.addCode=code;x.friendAdded=false}else if(added){x.addCode="";x.friendAdded=true}
+      }else{
+        if(!x.gateway&&st.w>=0)x.gateway=GW[st.w];
+        if(!String(x.account||"").trim()&&acc)x.account=acc;
+        if(!x.password&&pw)x.password=pw;
+        x.method="Log"+(x.gateway?" – "+x.gateway:"");
+      }
+    });
+    var firstBad=cart.find(function(x){return itemMissing(x).length});
+    cartRender();
+    if(!firstBad)return true;
+    var count=cart.filter(function(x){return itemMissing(x).length}).length;
+    if(st.g!==firstBad.gi)pickGame(firstBad.gi);
+    if(st.m!==firstBad.mk)method(firstBad.mk);
+    var miss=itemMissing(firstBad);
+    ["fc","gift-added","acc","pw"].forEach(function(id){$(id).removeAttribute("aria-invalid")});
+    $("gw").classList.remove("gw-invalid");
+    var label=firstBad.g+" – "+(firstBad.mk==="gift"?"nạp qua mã gift":"nạp bằng log");
+    var msg="Còn "+count+" gói trong giỏ chưa đủ thông tin ("+label+"). ";
+    if(miss[0]==="gift")bad($("fc"),msg+"Vui lòng nhập mã kết bạn Sky hoặc tích xác nhận đã kết bạn từ trước, rồi bấm Thanh toán lại.");
+    else if(miss[0]==="gw"){$("gw").classList.add("gw-invalid");say(msg+"Vui lòng chọn cổng log, nhập tài khoản và mật khẩu, rồi bấm Thanh toán lại.","bad")}
+    else if(miss[0]==="acc")bad($("acc"),msg+"Vui lòng nhập tài khoản và mật khẩu log, rồi bấm Thanh toán lại.");
+    else bad($("pw"),msg+"Vui lòng nhập mật khẩu log, rồi bấm Thanh toán lại.");
+    goForm();
+    return false;
   }
   function bad(el,msg){if(el){el.setAttribute("aria-invalid","true");el.focus()}say(msg,"bad")}
   function postBackend(payload){
@@ -1338,7 +1364,7 @@ small.note{display:block}
   $("gift-added").addEventListener("change",function(){
     if(this.checked){$("fc").value="";$("fc").removeAttribute("aria-invalid")}
     this.removeAttribute("aria-invalid");
-    $("gift-help").textContent=this.checked?"Đã xác nhận: bạn đã kết bạn với Rus Vanta từ trước.":"Bắt buộc nhập mã kết bạn hoặc xác nhận đã add từ trước để tiếp tục.";
+    $("gift-help").textContent=this.checked?"Đã xác nhận: bạn đã kết bạn với Rus Vanta từ trước.":"Có thể điền sau, nhưng cần nhập mã kết bạn hoặc xác nhận đã add từ trước trước khi thanh toán.";
   });
 
   ["account-button","account-button-m","account-button-drawer"].forEach(function(id){
@@ -1361,7 +1387,7 @@ small.note{display:block}
 
   $("cart-list").addEventListener("click",function(e){var b=e.target.closest("[data-remove]");if(!b)return;cart.splice(+b.dataset.remove,1);activeOrder=null;cartRender()});
   $("clear-cart").addEventListener("click",function(){cart=[];activeOrder=null;cartRender();say("Đã xóa giỏ hàng.")});
-  $("checkout").addEventListener("click",function(){if(!cart.length)return say("Giỏ hàng đang trống. Hãy thêm ít nhất một sản phẩm.","bad");if(!currentCustomer||!sessionToken){openAuth("login");return}showQR()});
+  $("checkout").addEventListener("click",function(){if(!cart.length)return say("Giỏ hàng đang trống. Hãy thêm ít nhất một sản phẩm.","bad");if(!activeOrder&&!completeCartInfo())return;if(!currentCustomer||!sessionToken){openAuth("login");return}showQR()});
   $("points-toggle").addEventListener("click",function(){if(!currentCustomer){openAuth("login");return}var opening=$("points-options").hidden;$("points-options").hidden=!opening;this.setAttribute("aria-expanded",String(opening))});
   $("points-redeem").addEventListener("change",function(){selectedRedeemPoints=Number(this.value)||0;activeOrder=null;cartRender()});
 
