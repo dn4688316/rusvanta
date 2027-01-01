@@ -4927,7 +4927,9 @@ body:not([data-view="uber"]) #mode-pill{display:none}
       w: -1,
     },
     cart = [],
-    activeOrder = null;
+    activeOrder = null,
+    pendingOrder = null,
+    creatingOrder = false;
   var SHEETS_WEB_APP_URL =
     "https://script.google.com/macros/s/AKfycbyKEbhhUrc_cD7VuOLeQ4lCG1A0ltLpV3qj00TW7b7kXEkA2tZJhCQmoXTcYGG-m3TH/exec";
   var byId = function (i) {
@@ -5748,7 +5750,7 @@ body:not([data-view="uber"]) #mode-pill{display:none}
           return;
         }
       } catch (err) {
-        if (/phiên đăng nhập|không hợp lệ/i.test((err && err.message) || "")) return;
+        if (/phiên đăng nhập/i.test((err && err.message) || "")) return;
       }
       if (payWatch.id === id) payWatch.timer = setTimeout(tick, 5000);
     };
@@ -5886,7 +5888,7 @@ body:not([data-view="uber"]) #mode-pill{display:none}
         }, 3500);
       }
     } catch (err) {
-      if (/phiên đăng nhập|không hợp lệ/i.test((err && err.message) || "")) {
+      if (/phiên đăng nhập/i.test((err && err.message) || "")) {
         sessionToken = "";
         currentCustomer = null;
         removeStorage("rusVantaSessionToken");
@@ -5900,7 +5902,18 @@ body:not([data-view="uber"]) #mode-pill{display:none}
       isSyncingStatus = false;
     }
   }
+  function cartSignature() {
+    return JSON.stringify([
+      currentCustomer,
+      selectedRedeemPoints,
+      cart.map(function (x) {
+        return [x.g, x.n, x.p, x.method, x.addCode, x.friendAdded, x.gateway, x.account, x.password, x.startAt];
+      }),
+    ]);
+  }
   async function showQR() {
+    if (creatingOrder) return;
+    if (activeOrder && currentCustomer && activeOrder.customerName !== currentCustomer) activeOrder = null;
     if (!cart.length)
       return setStatus("Giỏ hàng đang trống. Hãy thêm ít nhất một sản phẩm.", "bad");
     if (!activeOrder && !completeCartInfo()) return;
@@ -5914,10 +5927,14 @@ body:not([data-view="uber"]) #mode-pill{display:none}
       return;
     }
     if (!activeOrder) {
-      var orderId =
-          "RV" + Date.now().toString(36).toUpperCase().slice(-5) + randomHex(4).toUpperCase(),
-        createdAt = new Date().toISOString();
-      activeOrder = {
+      // Thử lại cùng một giỏ hàng thì dùng lại mã đơn cũ để không bị tạo 2 đơn
+      var signature = cartSignature();
+      var retry = pendingOrder && pendingOrder.signature === signature ? pendingOrder.order : null;
+      var orderId = retry
+          ? retry.id
+          : "RV" + Date.now().toString(36).toUpperCase().slice(-5) + randomHex(4).toUpperCase(),
+        createdAt = retry ? retry.createdAt : new Date().toISOString();
+      var order = retry || {
         id: orderId,
         createdAt: createdAt,
         customerName: currentCustomer,
@@ -5941,31 +5958,42 @@ body:not([data-view="uber"]) #mode-pill{display:none}
         discountAmount: discountAmount,
         total: amount,
       };
+      pendingOrder = { signature: signature, order: order };
+      creatingOrder = true;
       setStatus("Đang tạo đơn hàng, vui lòng chờ...");
       byId("checkout").disabled = true;
       try {
-        var response = await sendOrderToSheets(activeOrder);
+        var response = await sendOrderToSheets(order);
         if (!response || !response.success)
           throw new Error(
             response && response.message ? response.message : "Không thể ghi nhận đơn hàng.",
           );
       } catch (err) {
-        activeOrder = null;
+        creatingOrder = false;
         setStatus("Không thể tạo đơn: " + (err.message || "Lỗi kết nối."), "bad");
         byId("checkout").disabled = false;
+        if (/phiên đăng nhập/i.test(err.message || "")) {
+          endSession();
+          openAuth("login", true);
+        }
         return;
       }
+      creatingOrder = false;
+      pendingOrder = null;
       byId("checkout").disabled = false;
       setStatus("");
-      var history = readHistory(currentCustomer);
+      if (Number(response.paidAmount) >= 0) order.total = Number(response.paidAmount);
+      var history = readHistory(order.customerName).filter(function (h) {
+        return h.id !== orderId;
+      });
       history.push({
         id: orderId,
         createdAt: createdAt,
-        total: amount,
-        grossAmount: grossAmount,
-        discountAmount: discountAmount,
-        redeemPoints: selectedRedeemPoints,
-        items: cart.map(function (x) {
+        total: order.total,
+        grossAmount: order.grossAmount,
+        discountAmount: order.discountAmount,
+        redeemPoints: order.redeemPoints,
+        items: order.items.map(function (x) {
           return {
             name: x.g + " – " + x.n,
             price: x.p,
@@ -5973,13 +6001,18 @@ body:not([data-view="uber"]) #mode-pill{display:none}
         }),
         status: "Chờ thanh toán",
       });
-      saveHistory(currentCustomer, history);
-      if (selectedRedeemPoints) {
-        customerPoints = Math.max(0, customerPoints - selectedRedeemPoints);
+      saveHistory(order.customerName, history);
+      if (currentCustomer !== order.customerName) return;
+      var changedWhileWaiting = cartSignature() !== signature;
+      if (!changedWhileWaiting) activeOrder = order;
+      if (order.redeemPoints) {
+        customerPoints = Math.max(0, customerPoints - order.redeemPoints);
         saveLastPoints(currentCustomer, customerPoints);
         selectedRedeemPoints = 0;
-        renderCart();
       }
+      renderCart();
+      if (changedWhileWaiting)
+        return setStatus("Giỏ hàng vừa thay đổi. Vui lòng bấm Thanh toán lại.", "bad");
     }
     amount = activeOrder.total;
     var orderId = activeOrder.id,
@@ -6081,7 +6114,7 @@ body:not([data-view="uber"]) #mode-pill{display:none}
       acc = byId("acc").value.trim(),
       pw = byId("pw").value;
     cart.forEach(function (x) {
-      if (x.ub || x.gi !== state.g) return;
+      if (x.ub || x.gi !== state.g || !itemMissing(x).length) return;
       if (x.mk !== state.m) {
         x.mk = state.m;
         x.method = state.m === "gift" ? "Gift" : "Log";
@@ -6184,7 +6217,7 @@ body:not([data-view="uber"]) #mode-pill{display:none}
       }
       function pollResult() {
         if (finished) return;
-        if (Date.now() - startTime > 25000) {
+        if (Date.now() - startTime > 45000) {
           fail("Máy chủ phản hồi quá lâu. Vui lòng thử lại.");
           return;
         }
@@ -6259,7 +6292,7 @@ body:not([data-view="uber"]) #mode-pill{display:none}
       updatePointsUI();
       if (!byId("account-modal").hidden) renderHistory();
     } catch (err) {
-      if (/phiên đăng nhập|không hợp lệ/i.test(err.message || "")) {
+      if (/phiên đăng nhập/i.test(err.message || "")) {
         sessionToken = "";
         currentCustomer = null;
         removeStorage("rusVantaSessionToken");
@@ -6274,6 +6307,17 @@ body:not([data-view="uber"]) #mode-pill{display:none}
     }
   }
   var authForPay = false;
+  function endSession() {
+    sessionToken = "";
+    currentCustomer = null;
+    removeStorage("rusVantaSessionToken");
+    removeStorage("rusVantaCurrentCustomer");
+    customerPoints = 0;
+    selectedRedeemPoints = 0;
+    stopNotificationPolling();
+    syncAccountLabels();
+    updatePointsUI();
+  }
   function showAuthTab(tab) {
     var login = tab === "login";
     byId("login-form").hidden = !login;
@@ -6584,7 +6628,6 @@ body:not([data-view="uber"]) #mode-pill{display:none}
       renderCart();
       startNotificationPolling();
       if (authForPay && cart.length) byId("checkout").click();
-      if (authForPay && cart.length) byId("checkout").click();
     } catch (err) {
       authMessage(err.message || "Không thể tạo tài khoản.", true);
     } finally {
@@ -6626,7 +6669,7 @@ body:not([data-view="uber"]) #mode-pill{display:none}
       renderCart();
       syncOrderStatuses();
       startNotificationPolling();
-      if (cart.length) await showQR();
+      if (authForPay && cart.length) byId("checkout").click();
     } catch (err) {
       authMessage(err.message || "Không thể đăng nhập.", true);
     } finally {
